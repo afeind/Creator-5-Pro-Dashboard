@@ -4,7 +4,7 @@ A self-hosted web dashboard for the FlashForge **Creator 5 Pro** 3D printer. Liv
 
 Built against firmware **1.9.4**. It talks to the printer's local HTTP API on port 8898 — no cloud account, no vendor app.
 
-![status](https://img.shields.io/badge/firmware-1.9.4-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![release](https://img.shields.io/badge/release-v1.2.0-blue)
+![status](https://img.shields.io/badge/firmware-1.9.4-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![release](https://img.shields.io/badge/release-v1.3.0-blue)
 
 ---
 
@@ -18,6 +18,7 @@ Built against firmware **1.9.4**. It talks to the printer's local HTTP API on po
 - **Clear finish dialog** — remotely dismiss the on-screen "print complete" prompt (appears only while the printer reports `completed`)
 - **Lifetime totals** — print hours, filament used, free storage, firmware, door, fans, TVOC
 - **Job history** — the firmware keeps no per-job log, so the app records completed jobs itself
+- **Per-job filament** — metres used and approximate grams for every job, measured from the machine's own counter (see [Filament tracking](#filament-tracking))
 
 ---
 
@@ -89,6 +90,7 @@ curl -s -X POST http://192.168.1.100:8898/detail \
 | `PRINTER_CAM_PORT` | | `8080` | MJPEG camera port |
 | `PRINTER_CAM_PATH` | | `/?action=stream` | Camera path |
 | `DATA_DIR` | | `/data` | Where job history is written |
+| `FILAMENT_DIAMETER_MM` | | `1.75` | Filament diameter, used to convert length to grams |
 
 The container publishes port **5011**; change the mapping in `docker-compose.yml` if that clashes.
 
@@ -171,7 +173,56 @@ It then serves **exactly one client per enable** — when that client disconnect
 | `printProgress` | 0..1, not a percentage |
 | `remainingDiskSpace` | **GB**, not MB |
 | `cumulativePrintTime` | Minutes |
+| `cumulativeFilament` | Lifetime **metres**, all tools combined. The only filament figure the firmware gives — there is no per-job length |
+| `estimatedRightLen` / `estimatedRightWeight` | Always `0` on 1.9.4; do not rely on them for job filament |
 | `matlStationInfo.slotInfos[]` | Per-slot `materialName`, `materialColor` (hex), `hasFilament`; `currentSlot` marks the loaded one |
+
+---
+
+## Filament tracking
+
+The firmware reports filament as a **length only**, and only as a lifetime running
+total (`cumulativeFilament`, in metres). There is no per-job figure —
+`estimatedRightLen` / `estimatedRightWeight` read `0` on firmware 1.9.4.
+
+So the app measures each job as a **delta on that counter**: it latches the value
+when a job starts, follows it while the job runs, and subtracts when the job ends.
+The number is a measurement from the machine, not a slicer estimate, and it covers
+all four tools together — usage is not broken out per head.
+
+Two cases report **unknown** rather than a wrong number:
+
+- A job already running when the dashboard first sees it (`printDuration` > 120 s on
+  the first poll) has no baseline to subtract from, so its length would only cover
+  the tail. Restarting the container mid-job is fine — the baseline is persisted to
+  `history.json` and survives.
+- Jobs finished before this feature existed. They keep their old rows and sit out of
+  the filament totals; the counter fills in going forward.
+
+### Grams
+
+Mass is derived from length. A metre of round filament is
+`π·(d/2)²·1000 mm³`, so at the stock 1.75 mm that is **2.405 cm³/m**; multiply by the
+polymer density for grams per metre:
+
+| Material | Density (g/cm³) | Grams per metre |
+|---|---|---|
+| PLA | 1.24 | 2.98 |
+| PETG | 1.27 | 3.05 |
+| ABS | 1.04 | 2.50 |
+| ASA | 1.07 | 2.57 |
+| TPU | 1.21 | 2.91 |
+
+The material is taken from the filename first (`Tags_PETG_37m50s.gcode.3mf` → PETG),
+since that is what the plate was actually labelled with, then from the loaded
+material-station slot, then from the extruder's reported type. When none of those
+identify it, the figure falls back to the shop average of **0.33 m per gram**
+(≈3.03 g/m, between PLA and PETG) and the row is marked with an asterisk.
+
+Set `FILAMENT_DIAMETER_MM` if you run 2.85 mm.
+
+Because these come from a nominal diameter and a nominal density, treat the grams as
+**approximate** — good enough for spool budgeting, not for cost accounting to the gram.
 
 ### Full API surface
 
@@ -191,7 +242,7 @@ It then serves **exactly one client per enable** — when that client disconnect
 | `POST /api/clear_job` | Dismiss the on-screen "print complete" dialog (same as the printer's own Clear Platform button); verifies status leaves `completed` |
 | `GET /camera/stream` | Proxied MJPEG |
 | `GET /camera/thumb` | Current job thumbnail |
-| `GET /api/history` | Completed jobs recorded locally |
+| `GET /api/history` | Completed jobs recorded locally, with per-job filament metres and grams |
 | `GET /healthz` | Health check |
 
 ---

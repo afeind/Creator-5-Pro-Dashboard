@@ -1,6 +1,8 @@
 """Creator 5 Pro dashboard — status, light control, camera, job totals."""
 import json
+import math
 import os
+import re
 import threading
 import time
 
@@ -14,6 +16,7 @@ CAM_PATH = os.environ.get("PRINTER_CAM_PATH", "/?action=stream")
 SERIAL = os.environ.get("PRINTER_SERIAL", "")
 CHECK_CODE = os.environ.get("PRINTER_CHECK_CODE", "")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
+FILAMENT_DIAMETER_MM = float(os.environ.get("FILAMENT_DIAMETER_MM", "1.75"))
 
 BASE = f"http://{PRINTER_HOST}:{API_PORT}"
 CAM_URL = f"http://{PRINTER_HOST}:{CAM_PORT}{CAM_PATH}"
@@ -24,6 +27,82 @@ app = Flask(__name__)
 # Cache the last good poll so the UI degrades gracefully if the printer sleeps.
 _cache = {"detail": None, "ts": 0, "error": None}
 _lock = threading.Lock()
+
+# The live job's filament tally, mirrored in memory so /api/status doesn't read
+# the history file on every request. The on-disk copy is the durable one — it is
+# what lets a container restart mid-job keep its baseline.
+_current = None
+
+
+# --- filament mass estimation ---------------------------------------------
+#
+# The firmware only ever reports filament as a LENGTH (cumulativeFilament, in
+# metres). Mass is derived: a metre of round filament is
+#   pi * (d/2)^2 mm^2 * 1000 mm  =  cm^3 per metre,  times the polymer density.
+# For the stock 1.75 mm that is 2.405 cm^3/m, so PLA (1.24 g/cm^3) works out to
+# ~2.98 g/m and PETG (1.27) to ~3.05 g/m.
+#
+# When the material is unknown we fall back to the shop average of 0.33 m per
+# gram — i.e. ~3.03 g/m, which sits between PLA and PETG.
+CM3_PER_M = math.pi * (FILAMENT_DIAMETER_MM / 2.0) ** 2 * 1000.0 / 1000.0
+
+# g/cm^3, typical vendor figures for the spools this machine runs.
+DENSITY = {
+    "PLA": 1.24, "PETG": 1.27, "PCTG": 1.23, "ABS": 1.04, "ASA": 1.07,
+    "TPU": 1.21, "PC": 1.20, "PA": 1.14, "PA12": 1.01, "PVA": 1.23,
+    "HIPS": 1.04, "PP": 0.90, "PET": 1.38,
+}
+# Match longer names first so PETG never gets read as PET, PCTG as PC, etc.
+MATERIALS = tuple(sorted(DENSITY, key=len, reverse=True))
+
+UNKNOWN_M_PER_G = 0.33                      # average across PLA and PETG
+UNKNOWN_G_PER_M = 1.0 / UNKNOWN_M_PER_G     # ~3.03 g/m
+
+# A job whose printDuration already exceeds this on the first poll started
+# before we were watching, so there is no counter baseline to subtract from.
+MISSED_START_S = 120
+
+
+def grams_per_m(material):
+    """Grams per metre for a material name, or the PLA/PETG average."""
+    d = DENSITY.get((material or "").upper())
+    return CM3_PER_M * d if d else UNKNOWN_G_PER_M
+
+
+def filament_grams(length_m, material):
+    if not length_m:
+        return 0.0
+    return round(length_m * grams_per_m(material), 1)
+
+
+def material_from_name(name):
+    """Pull a material out of a slicer filename like Tags_PETG_37m50s.gcode.3mf."""
+    tokens = set(re.split(r"[^A-Za-z0-9]+", (name or "").upper()))
+    for m in MATERIALS:
+        if m in tokens:
+            return m
+    return ""
+
+
+def job_material(n):
+    """Best guess at what a job is printing in.
+
+    Filename first — it is what the user actually labelled the plate with —
+    then the loaded material-station slot, then the extruder's reported type
+    (which arrives as a ";"-joined pair like "PLA;PLA").
+    """
+    guess = material_from_name((n.get("job") or {}).get("file"))
+    if guess:
+        return guess
+    for s in (n.get("material_station") or {}).get("slots") or []:
+        if s.get("active") and s.get("material"):
+            return str(s["material"]).upper()
+    f = n.get("filament") or {}
+    for raw in (f.get("right_type"), f.get("left_type")):
+        part = str(raw or "").split(";")[0].strip().upper()
+        if part:
+            return part
+    return ""
 
 
 def ff_post(path, extra=None, timeout=8):
@@ -188,9 +267,12 @@ def normalize(d):
 def load_history():
     try:
         with open(HISTORY_FILE) as fh:
-            return json.load(fh)
+            hist = json.load(fh)
     except Exception:
-        return {"jobs": []}
+        hist = {}
+    hist.setdefault("jobs", [])
+    hist.setdefault("current", None)   # in-flight job's filament bookkeeping
+    return hist
 
 
 def save_history(hist):
@@ -204,9 +286,57 @@ def save_history(hist):
         pass
 
 
+def track_filament(hist, n):
+    """Maintain hist["current"] — the running filament tally for the live job.
+
+    There is no per-job filament figure in the API (estimatedRightLen reads 0
+    on this machine), but cumulativeFilament is a live, monotonically rising
+    lifetime metre count. So a job's usage is simply the delta across it: latch
+    the counter when the job starts and subtract when it finishes.
+
+    A job already underway when we first see it has no baseline — the delta
+    would only cover the tail of it — so its length is reported as unknown
+    rather than as a number that is quietly too low. printDuration is the tell:
+    a job we caught from the start is only seconds old on the first poll.
+    """
+    cur = hist.get("current") or {}
+    cum = n["filament"]["cumulative_m"]
+    fname = n["job"]["file"]
+
+    if cur.get("file") != fname:
+        missed_start = (n["job"]["elapsed_s"] or 0) > MISSED_START_S
+        cur = {
+            "file": fname,
+            "started_at": int(time.time()),
+            "start_cum_m": None if missed_start else cum,
+            "last_cum_m": cum,
+            "material": job_material(n),
+        }
+    else:
+        # Ignore a counter that went backwards (firmware reset / bad read).
+        if cum and cum >= (cur.get("last_cum_m") or 0):
+            cur["last_cum_m"] = cum
+        if not cur.get("material"):
+            cur["material"] = job_material(n)
+    hist["current"] = cur
+    return cur
+
+
+def current_filament_m(cur):
+    """Metres consumed so far by the tracked job, or None if unknowable."""
+    if not cur:
+        return None
+    start, last = cur.get("start_cum_m"), cur.get("last_cum_m")
+    if start is None or last is None:
+        return None
+    return round(max(0.0, last - start), 2)
+
+
 def poller():
     """Background poll: keeps the cache warm and logs finished jobs."""
-    last_file, last_printing = None, False
+    global _current
+    last_printing = False
+    _current = load_history().get("current")   # resume a job we were mid-way through
     while True:
         detail, err = fetch_detail()
         with _lock:
@@ -218,21 +348,36 @@ def poller():
         if detail:
             n = normalize(detail)
             printing = n["printing"]
-            fname = n["job"]["file"]
-            # printing -> not printing with high progress == a completed job
-            if last_printing and not printing and last_file:
-                hist = load_history()
+            hist = load_history()
+            cur = hist.get("current") or {}
+
+            if printing:
+                # One final counter read lands here before the job flips out of
+                # "printing", so the tally is current when we close it out below.
+                _current = track_filament(hist, n)
+                save_history(hist)
+            elif last_printing and cur.get("file"):
+                # printing -> not printing == a finished job. Fold in the last
+                # counter value first; it can still tick up on the final poll.
+                cum = n["filament"]["cumulative_m"]
+                if cum and cum >= (cur.get("last_cum_m") or 0):
+                    cur["last_cum_m"] = cum
+                length_m = current_filament_m(cur)
+                material = cur.get("material") or ""
                 hist["jobs"].append({
-                    "file": last_file,
+                    "file": cur["file"],
                     "finished_at": int(time.time()),
                     "duration_s": n["job"]["elapsed_s"],
                     "status": n["status"],
+                    "material": material,
+                    "filament_m": length_m,
+                    "filament_g": filament_grams(length_m, material) if length_m else None,
+                    "grams_estimated": bool(length_m) and not DENSITY.get(material.upper()),
                 })
                 hist["jobs"] = hist["jobs"][-500:]
+                hist["current"] = _current = None
                 save_history(hist)
             last_printing = printing
-            if printing:
-                last_file = fname
         time.sleep(10)
 
 
@@ -240,6 +385,20 @@ def poller():
 def index():
     return render_template("index.html", printer_host=PRINTER_HOST,
                            configured=bool(SERIAL and CHECK_CODE))
+
+
+def attach_live_filament(out):
+    """Add the running filament tally to the live job, from the poller's state."""
+    material = job_material(out)
+    cur = _current or {}
+    mine = cur.get("file") == out["job"]["file"]
+    length_m = current_filament_m(cur) if mine else None
+    out["job"]["material"] = material
+    out["job"]["filament_tracked"] = mine and cur.get("start_cum_m") is not None
+    out["job"]["filament_m"] = length_m
+    out["job"]["filament_g"] = filament_grams(length_m, material) if length_m else None
+    out["job"]["grams_estimated"] = not DENSITY.get(material.upper())
+    return out
 
 
 @app.route("/api/status")
@@ -250,13 +409,13 @@ def api_status():
             stale = _cache.get("detail")
             age = time.time() - _cache.get("ts", 0)
         if stale:
-            out = normalize(stale)
+            out = attach_live_filament(normalize(stale))
             out["_stale"] = True
             out["_age_s"] = int(age)
             out["_error"] = err
             return jsonify(out)
         return jsonify({"_error": err or "no data"}), 502
-    out = normalize(detail)
+    out = attach_live_filament(normalize(detail))
     out["_stale"] = False
     return jsonify(out)
 
@@ -361,9 +520,15 @@ def api_camera():
 def api_history():
     hist = load_history()
     jobs = hist.get("jobs", [])
+    # Jobs logged before filament tracking existed carry no length; they are
+    # left out of the totals rather than counted as zero.
+    tracked = [j for j in jobs if j.get("filament_m")]
     return jsonify({
         "count": len(jobs),
         "total_duration_s": sum(j.get("duration_s") or 0 for j in jobs),
+        "tracked_count": len(tracked),
+        "total_filament_m": round(sum(j["filament_m"] for j in tracked), 2),
+        "total_filament_g": round(sum(j.get("filament_g") or 0 for j in tracked), 1),
         "jobs": list(reversed(jobs[-50:])),
     })
 

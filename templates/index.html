@@ -70,6 +70,11 @@
   th{text-align:left;color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;
      letter-spacing:.06em;padding:6px 8px;border-bottom:1px solid var(--line)}
   td{padding:7px 8px;border-bottom:1px solid rgba(255,255,255,.04);font-variant-numeric:tabular-nums}
+  /* Seven columns need real room — scroll the table rather than crush the
+     filename into a one-character-wide ribbon. */
+  .hist{min-width:820px}
+  .hist td{white-space:nowrap}
+  .hist td.fn{white-space:normal;overflow-wrap:anywhere;min-width:220px}
   .file{font-size:13px;word-break:break-all;color:var(--text);margin-bottom:2px}
   .banner{background:rgba(248,81,73,.1);border:1px solid rgba(248,81,73,.35);color:#ffb4ae;
           padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px;display:none}
@@ -107,6 +112,7 @@
       <div class="row"><span>Elapsed</span><span id="jobElapsed">—</span></div>
       <div class="row"><span>Remaining</span><span id="jobLeft">—</span></div>
       <div class="row"><span>Speed</span><span id="jobSpeed">—</span></div>
+      <div class="row"><span>Filament used</span><span id="jobFil">—</span></div>
     </div>
 
     <div class="card">
@@ -124,8 +130,7 @@
       <h2>Material station</h2>
       <div id="slots" class="slots"><span style="color:var(--muted);font-size:13px">—</span></div>
       <div class="row"><span>Loaded type</span><span id="fType">—</span></div>
-      <div class="row"><span>Job length</span><span id="fLen">—</span></div>
-      <div class="row"><span>Job weight</span><span id="fWeight">—</span></div>
+      <div class="row"><span>Slicer estimate</span><span id="fLen">—</span></div>
       <div class="row"><span>Lifetime used</span><span id="fCum">—</span></div>
     </div>
 
@@ -134,7 +139,8 @@
       <div class="big"><span id="ltHours">—</span><span class="unit"> h printed</span></div>
       <div class="row"><span>Jobs logged</span><span id="ltJobs">—</span></div>
       <div class="row"><span>Logged runtime</span><span id="ltLogged">—</span></div>
-      <div class="row"><span>Filament</span><span id="ltFil">—</span></div>
+      <div class="row"><span>Filament (machine)</span><span id="ltFil">—</span></div>
+      <div class="row"><span>Filament (tracked jobs)</span><span id="ltTracked">—</span></div>
     </div>
 
     <div class="card">
@@ -156,10 +162,18 @@
 
   <div class="card" style="margin-top:14px">
     <h2>Recent jobs</h2>
-    <table>
-      <thead><tr><th>File</th><th>Finished</th><th>Duration</th><th>Result</th></tr></thead>
-      <tbody id="histBody"><tr><td colspan="4" style="color:var(--muted)">No jobs logged yet.</td></tr></tbody>
+    <div style="overflow-x:auto">
+    <table class="hist">
+      <thead><tr><th>File</th><th>Material</th><th>Finished</th><th>Duration</th>
+        <th>Filament Used</th><th>Approximate Filament Grams</th><th>Result</th></tr></thead>
+      <tbody id="histBody"><tr><td colspan="7" style="color:var(--muted)">No jobs logged yet.</td></tr></tbody>
     </table>
+    </div>
+    <p style="color:var(--muted);font-size:12px;margin:10px 2px 0">
+      Length is measured from the machine's own filament counter. Grams are derived from it
+      using the material's density — 2.98 g/m for PLA, 3.05 g/m for PETG. Rows marked
+      <b>*</b> had no identifiable material and use the 0.33 m/g PLA/PETG average.
+    </p>
   </div>
 
 </div>
@@ -216,6 +230,11 @@ function paint(d){
   $("jobElapsed").textContent = j.elapsed_s ? dur(j.elapsed_s) : "—";
   $("jobLeft").textContent = j.remaining_s ? dur(j.remaining_s) : "—";
   $("jobSpeed").textContent = j.speed_mm_s ? `${t1(j.speed_mm_s)} mm/s` + (j.speed_pct? ` (${j.speed_pct}%)`:"") : "—";
+  $("jobFil").textContent = j.filament_m
+    ? `${t1(j.filament_m)} m  ·  ~${t1(j.filament_g)} g${j.grams_estimated?" *":""}`
+    : !d.printing ? "—"
+    : j.filament_tracked ? "measuring…"
+    : "not tracked (job predates dashboard)";
 
   const thumb = $("jobThumb");
   if (j.has_thumb) { thumb.style.display="block"; if(!thumb.dataset.f || thumb.dataset.f!==j.file){
@@ -246,8 +265,9 @@ function paint(d){
   const activeSlot = sl.find(s=>s.active);
   $("fType").textContent = activeSlot ? `${activeSlot.material} (slot ${activeSlot.id})`
     : ([f.left_type,f.right_type].filter(Boolean).join(" / ") || "—");
-  $("fLen").textContent = f.est_len_m ? `${t1(f.est_len_m)} m` : "—";
-  $("fWeight").textContent = f.est_weight_g ? `${t1(f.est_weight_g)} g` : "—";
+  // The firmware's own per-job estimate; blank on Creator 5 Pro 1.9.x.
+  $("fLen").textContent = f.est_len_m
+    ? `${t1(f.est_len_m)} m` + (f.est_weight_g ? ` · ${t1(f.est_weight_g)} g` : "") : "—";
   $("fCum").textContent = f.cumulative_m ? `${t1(f.cumulative_m)} m` : "—";
   $("ltFil").textContent = f.cumulative_m ? `${t1(f.cumulative_m)} m` : "—";
 
@@ -289,12 +309,18 @@ async function loadHistory(){
     const h = await r.json();
     $("ltJobs").textContent = h.count || 0;
     $("ltLogged").textContent = h.total_duration_s ? dur(h.total_duration_s) : "—";
+    $("ltTracked").textContent = h.total_filament_m
+      ? `${t1(h.total_filament_m)} m · ~${t1(h.total_filament_g)} g (${h.tracked_count} jobs)` : "—";
     const tb = $("histBody");
     if (!h.jobs || !h.jobs.length) return;
     tb.innerHTML = h.jobs.map(j => `<tr>
-        <td style="word-break:break-all">${j.file||"—"}</td>
+        <td class="fn">${j.file||"—"}</td>
+        <td>${j.material||"—"}</td>
         <td>${new Date(j.finished_at*1000).toLocaleString()}</td>
         <td>${dur(j.duration_s)}</td>
+        <td>${j.filament_m ? t1(j.filament_m)+" m" : "—"}</td>
+        <td${j.grams_estimated ? ' title="No material identified — uses the 0.33 m/g PLA/PETG average"' : ""}>${
+          j.filament_g ? t1(j.filament_g)+" g"+(j.grams_estimated?" *":"") : "—"}</td>
         <td>${j.status||"—"}</td></tr>`).join("");
   }catch(e){}
 }
