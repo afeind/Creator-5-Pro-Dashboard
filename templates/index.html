@@ -25,9 +25,10 @@
   .dot.err{background:var(--err);box-shadow:0 0 0 3px rgba(248,81,73,.15)}
   .dot.warn{background:var(--warn)}
   .spacer{flex:1}
-  button{font:inherit;color:var(--text);background:var(--panel-2);border:1px solid var(--line);
-         border-radius:8px;padding:8px 14px;cursor:pointer;transition:.15s}
-  button:hover{border-color:#3a4756;background:#222a34}
+  a.btn,button{font:inherit;color:var(--text);background:var(--panel-2);border:1px solid var(--line);
+         border-radius:8px;padding:8px 14px;cursor:pointer;transition:.15s;
+         text-decoration:none;display:inline-block}
+  a.btn:hover,button:hover{border-color:#3a4756;background:#222a34}
   button.on{background:rgba(76,154,255,.15);border-color:var(--accent);color:#9dc4ff}
   .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
@@ -92,6 +93,7 @@
     </div>
     <span class="pill"><span class="dot" id="dot"></span><span id="statusText">connecting…</span></span>
     <div class="spacer"></div>
+    <a class="btn" href="/materials">Materials</a>
     <button id="unitBtn">°F</button>
     <button id="lightBtn">Light</button>
     <button id="camBtn">Camera</button>

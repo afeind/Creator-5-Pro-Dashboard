@@ -9,6 +9,8 @@ import time
 import requests
 from flask import Flask, Response, jsonify, render_template, request
 
+import materials
+
 PRINTER_HOST = os.environ.get("PRINTER_HOST", "192.168.1.100")
 API_PORT = int(os.environ.get("PRINTER_API_PORT", "8898"))
 CAM_PORT = int(os.environ.get("PRINTER_CAM_PORT", "8080"))
@@ -61,6 +63,12 @@ UNKNOWN_G_PER_M = 1.0 / UNKNOWN_M_PER_G     # ~3.03 g/m
 # A job whose printDuration already exceeds this on the first poll started
 # before we were watching, so there is no counter baseline to subtract from.
 MISSED_START_S = 120
+
+# Biggest believable rise in cumulativeFilament between two polls. Flat out
+# this machine extrudes well under a metre per poll interval; anything past
+# this is a firmware counter jump, not filament, and must not be banked
+# against a spool.
+MAX_DELTA_M = 10.0
 
 
 def grams_per_m(material):
@@ -286,6 +294,28 @@ def save_history(hist):
         pass
 
 
+def advance_counter(cur, cum):
+    """Fold a fresh cumulativeFilament reading into the live job's tally.
+
+    Returns the metres consumed since the previous reading, which is what gets
+    attributed to a material-station slot. A counter that stands still, goes
+    backwards (firmware reset / bad read) or leaps implausibly yields 0 — those
+    are bookkeeping noise, not filament.
+    """
+    if not cum:
+        return 0.0
+    last = cur.get("last_cum_m")
+    if last is None:
+        cur["last_cum_m"] = cum
+        return 0.0
+    if cum < last:
+        cur["last_cum_m"] = cum        # counter reset; re-baseline, bank nothing
+        return 0.0
+    cur["last_cum_m"] = cum
+    delta = cum - last
+    return delta if delta <= MAX_DELTA_M else 0.0
+
+
 def track_filament(hist, n):
     """Maintain hist["current"] — the running filament tally for the live job.
 
@@ -311,15 +341,65 @@ def track_filament(hist, n):
             "start_cum_m": None if missed_start else cum,
             "last_cum_m": cum,
             "material": job_material(n),
+            # Per-filament breakdown for this job, keyed material|colour. Unlike
+            # start_cum_m this works even for a job we joined late: it only ever
+            # counts deltas we actually saw.
+            "by_filament": {},
         }
+        delta = 0.0
     else:
-        # Ignore a counter that went backwards (firmware reset / bad read).
-        if cum and cum >= (cur.get("last_cum_m") or 0):
-            cur["last_cum_m"] = cum
+        delta = advance_counter(cur, cum)
         if not cur.get("material"):
             cur["material"] = job_material(n)
+        cur.setdefault("by_filament", {})
     hist["current"] = cur
-    return cur
+    return cur, delta
+
+
+def attribute_slot(n):
+    """Which spool is feeding right now — (material, colour, slot_id).
+
+    The station names the feeding slot in `currentSlot`, but that reads 0 when
+    nothing is selected, and a tool-changer job can be mid-swap. So fall back
+    to the one loaded slot whose material matches the job, and failing that to
+    the job's material with an unknown colour — a filament is still tracked by
+    type even when we cannot pin the colour down.
+    """
+    slots = (n.get("material_station") or {}).get("slots") or []
+    active = next((s for s in slots if s.get("active") and s.get("material")), None)
+    if active:
+        return active.get("material"), active.get("color"), active.get("id")
+
+    material = job_material(n)
+    if material:
+        matches = [s for s in slots if s.get("loaded")
+                   and str(s.get("material") or "").upper() == material]
+        if len(matches) == 1:
+            return matches[0].get("material"), matches[0].get("color"), matches[0].get("id")
+    return material, "", None
+
+
+def attribute(cur, n, delta_m):
+    """Bank `delta_m` against the feeding spool, live.
+
+    Written straight through to the database rather than held until the job
+    ends, so the page tracks a running print — and so a cancelled job still
+    counts the filament it really burned.
+    """
+    material, color, slot_id = attribute_slot(n)
+    if not material:
+        return                      # nothing to attribute it to; drop it
+    grams = delta_m * grams_per_m(material)
+    materials.add_usage(material, color, delta_m, grams)
+
+    b = cur.setdefault("by_filament", {}).setdefault(
+        materials.key(material, color),
+        {"material": materials.norm_material(material),
+         "color": materials.norm_color(color), "slot": slot_id, "m": 0.0, "g": 0.0})
+    b["m"] += delta_m
+    b["g"] += grams
+    if slot_id:
+        b["slot"] = slot_id
 
 
 def current_filament_m(cur):
@@ -351,19 +431,25 @@ def poller():
             hist = load_history()
             cur = hist.get("current") or {}
 
+            materials.register_slots((n.get("material_station") or {}).get("slots"))
+
             if printing:
                 # One final counter read lands here before the job flips out of
                 # "printing", so the tally is current when we close it out below.
-                _current = track_filament(hist, n)
+                _current, delta = track_filament(hist, n)
+                if delta:
+                    attribute(_current, n, delta)
                 save_history(hist)
             elif last_printing and cur.get("file"):
                 # printing -> not printing == a finished job. Fold in the last
                 # counter value first; it can still tick up on the final poll.
-                cum = n["filament"]["cumulative_m"]
-                if cum and cum >= (cur.get("last_cum_m") or 0):
-                    cur["last_cum_m"] = cum
+                delta = advance_counter(cur, n["filament"]["cumulative_m"])
+                if delta:
+                    attribute(cur, n, delta)
                 length_m = current_filament_m(cur)
                 material = cur.get("material") or ""
+                materials.commit_job(cur["file"], int(time.time()),
+                                     cur.get("by_filament"))
                 hist["jobs"].append({
                     "file": cur["file"],
                     "finished_at": int(time.time()),
@@ -533,6 +619,77 @@ def api_history():
     })
 
 
+@app.route("/materials")
+def materials_page():
+    return render_template("materials.html", printer_host=PRINTER_HOST)
+
+
+def loaded_slot_map():
+    """slot ids currently holding each (material, colour), from the last poll."""
+    with _lock:
+        detail = _cache.get("detail")
+    out = {}
+    if not detail:
+        return out
+    for s in (normalize(detail).get("material_station") or {}).get("slots") or []:
+        if s.get("loaded") and s.get("material"):
+            out.setdefault(materials.key(s["material"], s.get("color")), []).append(s.get("id"))
+    return out
+
+
+@app.route("/api/materials")
+def api_materials():
+    """The material tracking table: one row per material + colour.
+
+    Spool figures zero out when the user starts a new spool; lifetime figures
+    never do. `live` is the running job's attribution so far — already included
+    in the spool numbers, and shown separately only so it is obvious which
+    spool is currently ticking up.
+    """
+    fils = materials.list_filaments()
+    loaded = loaded_slot_map()
+    for f in fils:
+        f["loaded_slots"] = sorted(loaded.get(materials.key(f["material"], f["color"]), []))
+
+    cur = _current or {}
+    live = [dict(b, m=round(b["m"], 2), g=round(b["g"], 1))
+            for b in (cur.get("by_filament") or {}).values()]
+    return jsonify({
+        "filaments": fils,
+        "summary": materials.summary(fils),
+        "events": materials.recent_events(),
+        "spools": materials.spool_log(),
+        "live": {"file": cur.get("file") or "", "by_filament": live},
+        "default_spool_g": materials.DEFAULT_SPOOL_G,
+    })
+
+
+@app.route("/api/materials/<int:fid>/new_spool", methods=["POST"])
+def api_new_spool(fid):
+    """Start a new spool: archive this spool's tally and zero it. Lifetime stays."""
+    note = (request.get_json(silent=True) or {}).get("note", "")
+    row = materials.reset_spool(fid, note)
+    if not row:
+        return jsonify({"ok": False, "error": "no such filament"}), 404
+    return jsonify({"ok": True, "filament": row})
+
+
+@app.route("/api/materials/<int:fid>", methods=["POST"])
+def api_update_material(fid):
+    body = request.get_json(silent=True) or {}
+    row = materials.update_filament(fid, label=body.get("label"),
+                                    capacity_g=body.get("capacity_g"))
+    if not row:
+        return jsonify({"ok": False, "error": "nothing to update"}), 400
+    return jsonify({"ok": True, "filament": row})
+
+
+@app.route("/api/materials/<int:fid>", methods=["DELETE"])
+def api_delete_material(fid):
+    """Remove a row entirely — including its lifetime total and history."""
+    return jsonify({"ok": materials.delete_filament(fid)})
+
+
 @app.route("/camera/stream")
 def camera_stream():
     """Proxy the printer MJPEG so the dashboard works off-LAN via Caddy."""
@@ -573,6 +730,7 @@ def healthz():
     return jsonify({"ok": True})
 
 
+materials.init_db()
 threading.Thread(target=poller, daemon=True).start()
 
 if __name__ == "__main__":
